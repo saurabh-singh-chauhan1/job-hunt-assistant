@@ -1,0 +1,21 @@
+Senior Backend Engineer - AI Platform (Remote, India)
+Company: Acme Cloud
+
+We're building the platform that powers LLM features across our product.
+
+What you'll do
+- Design and run Python services that serve retrieval-augmented generation (RAG) features to millions of users
+- Own vector search infrastructure (pgvector / Qdrant) and evaluation pipelines
+- Improve latency, reliability and cost of LLM calls
+- Mentor engineers and drive code quality
+
+Must have
+- 4+ years of backend engineering in Python (FastAPI or Django)
+- PostgreSQL, Redis, Docker, Kubernetes
+- Experience shipping LLM / RAG features to production
+- AWS or GCP
+
+Nice to have
+- Qdrant, LangGraph, RAG evaluation (RAGAS)
+- Terraform
+- Experience with observability (Prometheus, Grafana, OpenTelemetry)
