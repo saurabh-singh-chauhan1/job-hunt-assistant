@@ -18,6 +18,8 @@ from .tracker import STATUSES
 app = typer.Typer(help="Multi-agent job hunt assistant", no_args_is_help=True)
 track_app = typer.Typer(help="Application tracker")
 app.add_typer(track_app, name="track")
+stories_app = typer.Typer(help="Story bank: your STAR interview stories")
+app.add_typer(stories_app, name="stories")
 
 LAST_SEARCH = settings.data_dir / "last_search.json"
 
@@ -63,6 +65,18 @@ def search(query: Optional[str] = typer.Argument(None, help="Defaults to your to
     results = _assistant().search(query, location, source, top)
     LAST_SEARCH.write_text(json.dumps([r.model_dump() for r in results], indent=1), encoding="utf-8")
     _print_results(results)
+
+
+@app.command()
+def links(query: str = typer.Argument(..., help="Role or keywords, e.g. 'machine learning engineer'"),
+          location: str = typer.Option("", "--location", "-l", help="City, e.g. Bengaluru"),
+          experience: Optional[int] = typer.Option(None, "--exp", help="Years of experience (0 = fresher)"),
+          days: int = typer.Option(7, help="Posted within this many days")):
+    """Print ready-made job searches for Naukri, LinkedIn, Indeed, Foundit, Internshala and Google Jobs."""
+    for link in scout.site_search_links(query, location, experience, days):
+        typer.secho(f"{link['site']:12}", bold=True, nl=False)
+        typer.echo(link["url"])
+    typer.echo("\nFound a job? Save its description to a file and run: jobhunt match --jd <file>")
 
 
 @app.command()
@@ -131,6 +145,72 @@ def usage():
     if not today:
         typer.echo("  none yet")
     typer.echo("\nCheck your exact free-tier limits at https://aistudio.google.com (Usage / Rate limits).")
+
+
+@app.command()
+def email(job_id: str = typer.Argument(..., help="Application id from `jobhunt track list`"),
+          kind: str = typer.Option("follow_up", "--type", help="follow_up | thank_you | referral | accept_offer | "
+                                                                "decline_offer | withdraw"),
+          notes: str = typer.Option("", help="Anything to mention")):
+    """Draft a job-search email and print a ready-to-send Gmail link."""
+    from . import integrations
+    from .tracker import Tracker
+
+    draft = _assistant().draft_email(job_id, kind, notes)
+    to = (Tracker(settings.db_path).get(job_id) or {}).get("contact_email") or ""
+    typer.secho(f"Subject: {draft.subject}\n", bold=True)
+    typer.echo(draft.body)
+    typer.echo("\nOpen in Gmail (nothing is sent until you press Send):")
+    typer.echo(integrations.gmail_compose_url(to, draft.subject, draft.body))
+
+
+@track_app.command("due")
+def track_due():
+    """Follow-ups that are due and upcoming interviews."""
+    from .tracker import Tracker
+
+    t = Tracker(settings.db_path)
+    due, upcoming = t.due_follow_ups(), t.upcoming_interviews()
+    for r in due:
+        typer.secho(f"FOLLOW UP  {r['title']} @ {r['company']}  (due {r['follow_up_on']})  [{r['job_id']}]", fg="yellow")
+    for r in upcoming:
+        typer.secho(f"INTERVIEW  {r['title']} @ {r['company']}  {r['interview_at'].replace('T', ' ')}  "
+                    f"[{r['job_id']}]", fg="cyan")
+    if not due and not upcoming:
+        typer.echo("Nothing due. Mark applications as 'applied' to get follow-up reminders.")
+
+
+@stories_app.command("list")
+def stories_list(full: bool = typer.Option(False, "--full", help="Show the full STAR text")):
+    """List your stories."""
+    from .storybank import StoryBank
+
+    stories = StoryBank(settings.stories_path).list()
+    if not stories:
+        typer.echo("No stories yet - run `jobhunt stories draft` or add them in the web app.")
+    for s in stories:
+        flag = "draft" if not s.reviewed else s.source
+        typer.secho(f"[{s.id}] ({flag}) {s.title}", bold=True)
+        if full:
+            typer.echo(s.as_text() + "\n")
+
+
+@stories_app.command("draft")
+def stories_draft(count: int = typer.Option(3, help="How many stories to draft")):
+    """Draft STAR stories from your resume (saved as drafts for you to review)."""
+    added = _assistant().draft_stories(count)
+    for s in added:
+        typer.secho(f"+ [{s.id}] {s.title}", fg="green")
+        typer.echo(s.as_text() + "\n")
+    typer.echo("Review and complete them in the web app (Story bank page).")
+
+
+@stories_app.command("delete")
+def stories_delete(story_id: str):
+    """Delete a story by id."""
+    from .storybank import StoryBank
+
+    typer.echo("Deleted." if StoryBank(settings.stories_path).delete(story_id) else f"No story with id {story_id}.")
 
 
 @track_app.command("list")

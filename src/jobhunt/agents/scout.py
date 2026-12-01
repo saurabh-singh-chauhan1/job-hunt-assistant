@@ -1,7 +1,13 @@
-"""Job Scout agent: searches Indian job listings through official APIs, or takes a job
-description you paste or upload.
+"""Job Scout agent: searches Indian job listings, or takes a job description you paste or upload.
 
-Sources (each needs its own free API key in .env; sources without a key are skipped):
+Default sources (free, no API key):
+- himalayas - Himalayas.app remote jobs open to candidates in India, with full descriptions.
+- jobicy    - Jobicy remote jobs for India / APAC.
+Optional sources:
+- google  - Google Search through Gemini "grounding" (Naukri, LinkedIn, Indeed...). Uses GEMINI_API_KEY but the
+            Gemini FREE tier has no search quota, so it is off unless JOBHUNT_GOOGLE_SEARCH=1 (paid tier).
+            Every job must come from a site Google actually returned, so the model can't invent listings.
+- adzuna / jsearch - need their own free API keys in .env (skipped without one):
 - adzuna  - Adzuna India (adzuna.in). Key: https://developer.adzuna.com/  -> ADZUNA_APP_ID + ADZUNA_APP_KEY
             Note: Adzuna only returns a snippet of each description.
 - jsearch - JSearch on RapidAPI, built on Google for Jobs, so it includes listings posted on
@@ -15,11 +21,15 @@ For a specific Naukri posting, copy or upload its description instead.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
+import re
+from urllib.parse import urlparse
 
 import httpx2 as httpx
 
+from ..config import settings  # noqa: F401  (loads .env so the key checks below work)
 from ..parsing import extract_text, html_to_text
 from ..schemas import JobPosting
 
@@ -96,7 +106,119 @@ def search_jsearch(query: str, location: str = "", limit: int = 20) -> list[JobP
     return jobs
 
 
+# --------------------------------------------------------------------------- Google Search (via Gemini)
+GOOGLE_SYSTEM = """You find real, currently open job postings in India using Google Search.
+Search job sites such as naukri.com, linkedin.com/jobs, indeed.co.in, foundit.in, instahyre.com, wellfound.com,
+cutshort.io and company career pages. Only include postings you actually found in the search results, posted
+within roughly the last 30 days. Never invent a job, company or URL.
+Reply with ONLY a JSON array (no prose, no markdown fences). Each item:
+{"title": str, "company": str, "location": str, "url": str (the posting's URL from the results),
+ "site": str (domain, e.g. "naukri.com"), "posted": str (as shown, or ""),
+ "summary": str (80-150 words: role, key responsibilities, required skills, experience level)}"""
+
+
+def _domain(url_or_host: str) -> str:
+    host = urlparse(url_or_host).netloc if "://" in url_or_host else url_or_host
+    host = host.lower().split(":")[0]
+    return host[4:] if host.startswith("www.") else host
+
+
+def _same_site(a: str, b: str) -> bool:
+    a, b = _domain(a), _domain(b)
+    return bool(a and b) and (a == b or a.endswith("." + b) or b.endswith("." + a))
+
+
+def search_google(query: str, location: str = "", limit: int = 15) -> list[JobPosting]:
+    from ..llm import GeminiLLM, UsageTracker
+
+    where = location or "India"
+    prompt = (f"Find up to {limit} open job postings for: {query}\nLocation: {where}\n"
+              "Prefer postings that list responsibilities and requirements.")
+    llm = GeminiLLM(settings, usage=UsageTracker(settings.usage_path))
+    text, sources = llm.search_web(system=GOOGLE_SYSTEM, prompt=prompt)
+    if not sources:
+        raise JobSourceError("Google Search returned no verifiable sources - try different keywords.")
+    match = re.search(r"\[.*\]", text, re.S)
+    try:
+        items = json.loads(match.group(0)) if match else []
+    except json.JSONDecodeError:
+        items = []
+    jobs = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict) or not it.get("title"):
+            continue
+        url, site = str(it.get("url", "")), str(it.get("site", "")) or _domain(str(it.get("url", "")))
+        src = next((s for s in sources if _same_site(site, s["domain"]) or _same_site(url, s["domain"])), None)
+        if src is None:  # not backed by a real search result -> drop it
+            continue
+        if not _same_site(url, src["domain"]):
+            url = src["uri"]
+        jobs.append(JobPosting(
+            id="google-" + hashlib.sha1(f"{it['title']}|{it.get('company', '')}|{url}".encode()).hexdigest()[:12],
+            source=_domain(site) or src["domain"],
+            title=str(it["title"]),
+            company=str(it.get("company", "")),
+            location=str(it.get("location", "")) or where,
+            url=url,
+            description=str(it.get("summary", "")),
+            tags=[t for t in [str(it.get("posted", "")), "via Google Search"] if t],
+        ))
+    return jobs[:limit]
+
+
+# --------------------------------------------------------------------------- Himalayas (no key)
+def search_himalayas(query: str, location: str = "", limit: int = 20) -> list[JobPosting]:
+    """Remote jobs that accept candidates in India. `location` is ignored (all jobs are remote)."""
+    data = _get_json("https://himalayas.app/jobs/api/search", {"q": query, "country": "India"})
+    jobs = []
+    for j in data.get("jobs", []):
+        allowed = j.get("locationRestrictions") or []
+        if allowed and "India" not in allowed:
+            continue
+        salary = ""
+        if j.get("minSalary") and j.get("currency"):
+            salary = f"{j['currency']} {int(j['minSalary']):,}" + (f"-{int(j['maxSalary']):,}" if j.get("maxSalary") else "")
+        jobs.append(JobPosting(
+            id=f"himalayas-{hashlib.sha1(str(j.get('guid') or j.get('applicationLink')).encode()).hexdigest()[:12]}",
+            source="Himalayas",
+            title=html_to_text(j.get("title", "")),
+            company=html_to_text(j.get("companyName", "")),
+            location="Remote · India" if allowed else "Remote · Worldwide",
+            url=j.get("applicationLink", ""),
+            description=html_to_text(j.get("description") or j.get("excerpt") or ""),
+            tags=[t for t in [j.get("employmentType") or "", j.get("seniority") and str(j["seniority"]) or "", salary] if t],
+        ))
+    return jobs[:limit]
+
+
+# --------------------------------------------------------------------------- Jobicy (no key)
+def search_jobicy(query: str, location: str = "", limit: int = 20) -> list[JobPosting]:
+    """Remote jobs for India (falls back to APAC-wide). `location` is ignored."""
+    jobs: list[JobPosting] = []
+    for geo in ("india", "apac"):
+        data = _get_json("https://jobicy.com/api/v2/remote-jobs", {"count": 50, "geo": geo, "tag": query})
+        for j in data.get("jobs", []) or []:
+            jobs.append(JobPosting(
+                id=f"jobicy-{j.get('id')}",
+                source="Jobicy",
+                title=html_to_text(j.get("jobTitle", "")),
+                company=html_to_text(j.get("companyName", "")),
+                location=f"Remote · {j.get('jobGeo', '')}".strip(" ·"),
+                url=j.get("url", ""),
+                description=html_to_text(j.get("jobDescription") or j.get("jobExcerpt") or ""),
+                tags=[t for t in [str(j.get("jobLevel") or ""), ", ".join(j.get("jobType") or [])
+                                  if isinstance(j.get("jobType"), list) else str(j.get("jobType") or "")] if t],
+            ))
+        if len(jobs) >= 5:
+            break
+    return jobs[:limit]
+
+
 SOURCES = {
+    "himalayas": {"label": "Himalayas (remote jobs open to India, no key)", "fn": search_himalayas, "env": []},
+    "jobicy": {"label": "Jobicy (remote India/APAC jobs, no key)", "fn": search_jobicy, "env": []},
+    "google": {"label": "Google Search via Gemini (paid tier only)", "fn": search_google,
+               "env": ["GEMINI_API_KEY"]},
     "adzuna": {"label": "Adzuna India", "fn": search_adzuna, "env": ["ADZUNA_APP_ID", "ADZUNA_APP_KEY"]},
     "jsearch": {"label": "JSearch (Naukri, LinkedIn, Indeed… via Google Jobs)", "fn": search_jsearch,
                 "env": ["RAPIDAPI_KEY"]},
@@ -104,7 +226,13 @@ SOURCES = {
 
 
 def configured_sources() -> list[str]:
-    return [name for name, s in SOURCES.items() if all(os.getenv(e) for e in s["env"])]
+    def has_key(name: str, src: dict) -> bool:
+        if name == "google":  # needs the Gemini key AND an explicit opt-in (no search quota on the free tier)
+            return os.getenv("JOBHUNT_GOOGLE_SEARCH") == "1" and bool(
+                os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+        return all(os.getenv(e) for e in src["env"])
+
+    return [name for name, s in SOURCES.items() if has_key(name, s)]
 
 
 def search_jobs(query: str, location: str = "", sources: list[str] | None = None,
@@ -113,8 +241,7 @@ def search_jobs(query: str, location: str = "", sources: list[str] | None = None
     wanted = [s for s in (sources or available) if s in SOURCES]
     if not available:
         raise JobSourceError(
-            "No job board API keys found. Add ADZUNA_APP_ID + ADZUNA_APP_KEY and/or RAPIDAPI_KEY to .env "
-            "(both have free plans), or paste/upload a job description instead."
+            "No job source available - paste or upload a job description instead."
         )
     missing = [s for s in wanted if s not in available]
     if missing:
@@ -132,6 +259,43 @@ def search_jobs(query: str, location: str = "", sources: list[str] | None = None
     if not found and errors:
         raise JobSourceError("All job sources failed - " + "; ".join(errors))
     return list(found.values())
+
+
+# --------------------------------------------------------------------------- job-site search links
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+
+def site_search_links(query: str, location: str = "", experience: int | None = None,
+                      days: int = 7) -> list[dict]:
+    """Ready-made search URLs for Indian job sites. They open in the user's browser - nothing is
+    scraped, so they can't be blocked. `experience` = years (0 = fresher); `days` = posted within."""
+    from urllib.parse import quote_plus
+
+    q, loc = query.strip(), location.strip()
+    qp, lp = quote_plus(q), quote_plus(loc)
+    links = []
+
+    naukri = f"https://www.naukri.com/{_slug(q)}-jobs" + (f"-in-{_slug(loc)}" if loc else "")
+    params = [f"k={qp}"] + ([f"l={lp}"] if loc else []) + ([f"experience={experience}"] if experience is not None else [])
+    params.append(f"jobAge={days}")
+    links.append({"site": "Naukri", "url": f"{naukri}?{'&'.join(params)}"})
+
+    li = f"https://www.linkedin.com/jobs/search/?keywords={qp}&location={quote_plus(loc or 'India')}" \
+         f"&f_TPR=r{days * 86400}"
+    if experience is not None:
+        li += "&f_E=" + ("1%2C2" if experience <= 1 else "2%2C3" if experience <= 4 else "4")
+    links.append({"site": "LinkedIn", "url": li})
+
+    links.append({"site": "Indeed", "url": f"https://in.indeed.com/jobs?q={qp}&l={lp}&fromage={days}"})
+    links.append({"site": "Foundit", "url": f"https://www.foundit.in/srp/results?query={qp}"
+                                            + (f"&locations={lp}" if loc else "")
+                                            + (f"&experienceRanges={experience}~{experience}" if experience is not None else "")})
+    links.append({"site": "Internshala", "url": f"https://internshala.com/jobs/{_slug(q)}-jobs"
+                                                + (f"-in-{_slug(loc)}" if loc else "") + "/"})
+    links.append({"site": "Google Jobs", "url": "https://www.google.com/search?ibp=htl;jobs&q="
+                                                + quote_plus(f"{q} jobs" + (f" in {loc}" if loc else " in India"))})
+    return links
 
 
 # --------------------------------------------------------------------------- manual input

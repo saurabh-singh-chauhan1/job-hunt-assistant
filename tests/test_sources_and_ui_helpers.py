@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from types import SimpleNamespace
 
 import docx
@@ -39,11 +40,13 @@ def boards(monkeypatch):
     monkeypatch.setattr(scout, "_get_json", fake_get)
     for k in ("ADZUNA_APP_ID", "ADZUNA_APP_KEY", "RAPIDAPI_KEY"):
         monkeypatch.setenv(k, "test")
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):  # keep the Google Search source (real API) out of these tests
+        monkeypatch.delenv(k, raising=False)
     return seen
 
 
 def test_india_sources_parse_and_dedupe(boards):
-    jobs = scout.search_jobs("python", "Bengaluru")
+    jobs = scout.search_jobs("python", "Bengaluru", sources=["adzuna", "jsearch"])
     by_id = {j.id: j for j in jobs}
     assert set(by_id) == {"adzuna-123", "jsearch-abc"}  # cross-posted Infosys job kept once
     az = by_id["adzuna-123"]
@@ -56,12 +59,29 @@ def test_india_sources_parse_and_dedupe(boards):
     assert boards[1][1]["query"] == "python in Bengaluru" and boards[1][1]["country"] == "in"
 
 
-def test_no_keys_gives_clear_error(monkeypatch):
-    for k in ("ADZUNA_APP_ID", "ADZUNA_APP_KEY", "RAPIDAPI_KEY"):
+def test_default_sources_need_no_keys(monkeypatch):
+    for k in ("ADZUNA_APP_ID", "ADZUNA_APP_KEY", "RAPIDAPI_KEY", "JOBHUNT_GOOGLE_SEARCH"):
         monkeypatch.delenv(k, raising=False)
-    assert scout.configured_sources() == []
-    with pytest.raises(scout.JobSourceError, match="No job board API keys"):
-        scout.search_jobs("python")
+    monkeypatch.setenv("GEMINI_API_KEY", "x")
+    assert scout.configured_sources() == ["himalayas", "jobicy"]  # Google search is opt-in (no free quota)
+    monkeypatch.setenv("JOBHUNT_GOOGLE_SEARCH", "1")
+    assert "google" in scout.configured_sources()
+
+
+def test_himalayas_keeps_india_and_worldwide_only(monkeypatch):
+    data = {"jobs": [
+        {"title": "ML Engineer", "companyName": "Aidaptive", "locationRestrictions": ["India"], "guid": "1",
+         "applicationLink": "https://himalayas.app/a", "description": "<p>Build models</p>", "employmentType": "Full Time"},
+        {"title": "Data Scientist", "companyName": "Anywhere Inc", "locationRestrictions": [], "guid": "2",
+         "applicationLink": "https://himalayas.app/b", "excerpt": "Remote anywhere"},
+        {"title": "US Only Role", "companyName": "X", "locationRestrictions": ["United States"], "guid": "3"},
+    ]}
+    seen = {}
+    monkeypatch.setattr(scout, "_get_json", lambda url, params=None, headers=None: seen.update(params) or data)
+    jobs = scout.search_himalayas("machine learning")
+    assert [j.company for j in jobs] == ["Aidaptive", "Anywhere Inc"]
+    assert jobs[0].location == "Remote · India" and jobs[0].description == "Build models"
+    assert seen == {"q": "machine learning", "country": "India"}
 
 
 def test_jd_upload_docx_and_txt(jd_text):
@@ -107,3 +127,40 @@ def test_gemini_thinking_level_and_fallback(tmp_path):
     llm = GeminiLLM(cfg, client=SimpleNamespace(models=SimpleNamespace(generate_content=gen)))
     assert llm.structured(system="s", prompt="p", schema=FitReport).score == 70
     assert str(calls[0].thinking_level).endswith("LOW") and calls[1] is None  # retried without thinking config
+
+
+def test_google_search_keeps_only_grounded_jobs(monkeypatch):
+    """Jobs whose site wasn't in Google's results are dropped; fake URLs on real sites are replaced."""
+    reply = json.dumps([
+        {"title": "ML Engineer", "company": "Swiggy", "location": "Bengaluru", "url": "https://www.naukri.com/job-1",
+         "site": "naukri.com", "posted": "3 days ago", "summary": "Build ranking models."},
+        {"title": "Data Scientist", "company": "Ghost Corp", "url": "https://fakejobs.example/2", "site": "fakejobs.example"},
+        {"title": "AI Engineer", "company": "Zoho", "url": "https://made-up.linkedin.com/x", "site": "linkedin.com"},
+    ])
+    sources = [{"domain": "naukri.com", "title": "naukri.com", "uri": "https://grounding/1"},
+               {"domain": "linkedin.com", "title": "linkedin.com", "uri": "https://grounding/2"}]
+    monkeypatch.setattr("jobhunt.llm.GeminiLLM.search_web", lambda self, system, prompt: (f"Here:\n{reply}", sources))
+    monkeypatch.setattr("jobhunt.llm.GeminiLLM.__init__", lambda self, *a, **k: None)
+    jobs = scout.search_google("ml engineer", "Bengaluru")
+    assert [j.company for j in jobs] == ["Swiggy", "Zoho"]  # Ghost Corp dropped
+    assert jobs[0].url == "https://www.naukri.com/job-1" and jobs[0].source == "naukri.com"
+    assert jobs[1].url.endswith("made-up.linkedin.com/x")  # subdomain of a grounded site is kept
+
+
+def test_google_search_without_sources_fails_safely(monkeypatch):
+    monkeypatch.setattr("jobhunt.llm.GeminiLLM.search_web", lambda self, system, prompt: ('[{"title": "x"}]', []))
+    monkeypatch.setattr("jobhunt.llm.GeminiLLM.__init__", lambda self, *a, **k: None)
+    with pytest.raises(scout.JobSourceError, match="no verifiable sources"):
+        scout.search_google("anything")
+
+
+def test_site_search_links():
+    links = {l["site"]: l["url"] for l in scout.site_search_links("Machine Learning Engineer", "Bengaluru", 0, 7)}
+    assert set(links) == {"Naukri", "LinkedIn", "Indeed", "Foundit", "Internshala", "Google Jobs"}
+    assert links["Naukri"].startswith("https://www.naukri.com/machine-learning-engineer-jobs-in-bengaluru?")
+    assert "experience=0" in links["Naukri"] and "jobAge=7" in links["Naukri"]
+    assert "keywords=Machine+Learning+Engineer" in links["LinkedIn"] and "f_TPR=r604800" in links["LinkedIn"]
+    assert "fromage=7" in links["Indeed"]
+    no_city = {l["site"]: l["url"] for l in scout.site_search_links("Data Scientist")}
+    assert no_city["Naukri"].startswith("https://www.naukri.com/data-scientist-jobs?")
+    assert "location=India" in no_city["LinkedIn"]

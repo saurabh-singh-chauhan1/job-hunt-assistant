@@ -136,24 +136,55 @@ class GeminiLLM:
     def structured(
         self, *, system: str, prompt: str, schema: type[T], effort: Effort = "medium", max_tokens: int = 16000
     ) -> T:
-        model = self.model_for(effort)
+        return self._with_backup(self.model_for(effort),
+                                 lambda m: self._call(m, system, prompt, schema, max_tokens))
+
+    def search_web(self, *, system: str, prompt: str, max_tokens: int = 8000) -> tuple[str, list[dict]]:
+        """Answer using live Google Search results (Gemini "grounding"; uses the same API key).
+
+        Returns the model's text and the web sources it actually used: [{"domain", "title", "uri"}].
+        """
+        def run(model: str):
+            resp = self._call(model, system, prompt, None, max_tokens, search=True)
+            cand = (resp.candidates or [None])[0]
+            meta = getattr(cand, "grounding_metadata", None)
+            sources = []
+            for chunk in (getattr(meta, "grounding_chunks", None) or []):
+                web = getattr(chunk, "web", None)
+                if web is not None:
+                    sources.append({"domain": (web.domain or web.title or "").lower(),
+                                    "title": web.title or "", "uri": web.uri or ""})
+            return resp.text or "", sources
+
+        return self._with_backup(self.cfg.gemini_fast_model, run)
+
+    def _with_backup(self, model: str, run):
         backup = self.cfg.gemini_fast_model if model == self.cfg.gemini_model else self.cfg.gemini_model
         try:
-            return self._call(model, system, prompt, schema, max_tokens)
+            return run(model)
         except ModelUnavailable as first:
             if backup == model:
                 raise
             log.warning("%s unavailable (%s); retrying on %s", model, first, backup)
             try:
-                return self._call(backup, system, prompt, schema, max_tokens)
+                return run(backup)
             except ModelUnavailable as second:
                 raise ModelUnavailable(f"Both Gemini models are unavailable right now ({first}). "
                                        "Free-tier demand spikes are usually short - try again in a few minutes.") from second
 
-    def _call(self, model: str, system: str, prompt: str, schema: type[T], max_tokens: int) -> T:
+    def _call(self, model: str, system: str, prompt: str, schema: type[T] | None, max_tokens: int,
+              search: bool = False):
+        """One request with retries. Returns a parsed `schema` object, or the raw response when schema is None."""
         from google.genai import errors, types
 
         def make_config():
+            if search:
+                return types.GenerateContentConfig(
+                    system_instruction=system,
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    max_output_tokens=max_tokens,
+                    thinking_config=self._thinking(model),
+                )
             return types.GenerateContentConfig(
                 system_instruction=system,
                 response_mime_type="application/json",
@@ -210,11 +241,14 @@ class GeminiLLM:
                 ) from e
 
         if self.usage:
-            self.usage.record(model)
+            self.usage.record(f"{model} (search)" if search else model)
+        if schema is None:
+            self._check_finish(resp, model)
+            return resp
         return self._parse(resp, schema, model)
 
     @staticmethod
-    def _parse(resp, schema: type[T], model: str) -> T:
+    def _check_finish(resp, model: str) -> None:
         feedback = getattr(resp, "prompt_feedback", None)
         if feedback is not None and getattr(feedback, "block_reason", None):
             raise LLMRefusal(f"Gemini blocked the prompt ({feedback.block_reason}).")
@@ -224,6 +258,10 @@ class GeminiLLM:
             raise LLMRefusal(f"Gemini stopped the response for safety reasons ({reason}).")
         if "MAX_TOKENS" in reason:
             raise LLMError(f"{model} hit its output limit before finishing; try again or use a shorter input.")
+
+    @classmethod
+    def _parse(cls, resp, schema: type[T], model: str) -> T:
+        cls._check_finish(resp, model)
         if isinstance(resp.parsed, schema):
             return resp.parsed
         try:

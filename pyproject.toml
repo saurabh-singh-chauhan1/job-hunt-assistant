@@ -6,6 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "anthropic>=2.14.0",
+    "chromadb>=1.5.9",
+    "fpdf2>=2.9.0",
     "google-genai>=3.6.1",
     "httpx2>=2.16.2",
     "pydantic>=2.14.4",

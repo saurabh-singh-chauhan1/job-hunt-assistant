@@ -20,6 +20,9 @@ from jobhunt.schemas import (
     TailoredResume,
 )
 
+from jobhunt.agents.emailer import EmailDraft
+from jobhunt.storybank import StoryDraft, StoryDrafts
+
 SAMPLES = Path(__file__).parent.parent / "samples"
 
 
@@ -67,6 +70,13 @@ class FakeLLM:
                                  next_question=f"Question {self.interview_q}?", question_type="technical")
         if schema is InterviewSummary:
             return InterviewSummary(overall_score=7, strengths=["clear"], improve=["metrics"], practice_plan=["STAR"])
+        if schema is EmailDraft:
+            return EmailDraft(subject="Following up on my application", body="Hello,\n...\nPriya Sharma")
+        if schema is StoryDrafts:
+            return StoryDrafts(stories=[StoryDraft(
+                title="RAG support assistant", situation="Support team overloaded at FinLeap",
+                task="Reduce tier-1 tickets", action="I built a RAG assistant over 12,000 articles with pgvector",
+                result="Deflected 31% of tier-1 tickets", skills=["RAG", "pgvector", "FastAPI"])])
         raise AssertionError(f"unexpected schema {schema}")
 
 
@@ -78,7 +88,7 @@ def fake_llm():
 @pytest.fixture
 def cfg(tmp_path):
     return Settings(provider="anthropic", model="claude-opus-5-5", data_dir=tmp_path, max_llm_matches=2,
-                    max_parallel_agents=2, max_revisions=2)
+                    max_parallel_agents=2, max_revisions=2, retrieval="bm25")
 
 
 @pytest.fixture

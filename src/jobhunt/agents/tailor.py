@@ -23,8 +23,9 @@ from ..schemas import (
 
 TAILOR_SYSTEM = """You tailor resumes for specific jobs.
 Rules:
-- Use only facts from the original resume. You may reword, reorder, merge and trim bullets, and surface
-  relevant details, but never add employers, titles, dates, metrics, tools or achievements that are not there.
+- Use only facts from the original resume and, if present, the candidate's notes and story bank (also verified
+  facts). You may reword, reorder, merge and trim bullets, and surface relevant details from the stories, but
+  never add employers, titles, dates, metrics, tools or achievements that are not there.
 - Lead each bullet with a strong verb, keep the original numbers, and mirror the job's keywords where the
   candidate genuinely has that skill.
 - Put the most relevant roles' bullets first; cut bullets that do not help for this job (keep at least 2 per role).
@@ -34,11 +35,12 @@ LETTER_SYSTEM = """You write concise, specific cover letters.
 - 250-350 words, 3-4 paragraphs, plain text, no placeholders like [Company].
 - Open with why this role at this company, then 2-3 concrete achievements from the resume that map to
   the job's needs, then a short close.
-- Use only facts from the resume. No clichés such as "I am writing to express my interest"."""
+- Use only facts from the resume, notes and story bank. Stories make good concrete examples. No clichés such as "I am writing to express my interest"."""
 
 CRITIC_SYSTEM = """You are a strict fact-checker for job applications.
-Compare the tailored resume and cover letter against the ORIGINAL resume.
-Flag any claim that is unsupported (not in the original), exaggerated (inflated scope, numbers or seniority),
+Compare the tailored resume and cover letter against the ORIGINAL resume. The candidate's notes and story bank,
+when included with it, are verified facts too.
+Flag any claim that is unsupported (in none of those), exaggerated (inflated scope, numbers or seniority),
 or irrelevant filler. Rewording and reordering are fine. Approve only if there are no unsupported or
 exaggerated claims."""
 

@@ -19,6 +19,9 @@ INTERVIEWER_SYSTEM = """You are an experienced interviewer for the role describe
 - Follow up on vague answers before moving on.
 - Grade each answer 1-10: structure (STAR for behavioral), specificity, technical correctness, relevance.
   Feedback is 2-4 direct sentences: what worked and what to change.
+- The candidate excerpts may include STAR stories from their story bank (sources starting with "story:").
+  Ask questions those stories can answer, and in model_answer_hint point to the story that fits best
+  ("Use your story '<title>': ...").
 - When the planned number of questions has been asked and answered, return an empty next_question and
   question_type "none"."""
 
@@ -52,7 +55,7 @@ def next_step(llm: LLM, session: InterviewSession, retriever: Retriever, answer:
     if answer is not None and session.turns:
         session.turns[-1].answer = answer
     asked = sum(1 for t in session.turns if t.question)
-    evidence = retriever.context(" ".join(session.reqs.must_have_skills + session.reqs.responsibilities), k=4)
+    evidence = retriever.context(" ".join(session.reqs.must_have_skills + session.reqs.responsibilities), k=6)
     prompt = f"""<job title="{session.job.title}" company="{session.job.company}">
 <requirements>{session.reqs.model_dump_json()}</requirements>
 </job>

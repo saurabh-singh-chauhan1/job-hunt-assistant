@@ -49,6 +49,8 @@ class Settings:
     gemini_timeout_s: int = field(default_factory=lambda: int(_env("JOBHUNT_GEMINI_TIMEOUT", "120")))
 
     data_dir: Path = field(default_factory=lambda: Path(_env("JOBHUNT_DATA_DIR", "data")))
+    # hybrid = BM25 + local embeddings (Chroma, no API quota); bm25 = keywords only
+    retrieval: str = field(default_factory=lambda: _env("JOBHUNT_RETRIEVAL", "hybrid").lower())
     # Cache every LLM response on disk so re-running a command costs no quota.
     cache_enabled: bool = field(default_factory=lambda: _env("JOBHUNT_CACHE", "1") != "0")
 
@@ -79,6 +81,10 @@ class Settings:
     @property
     def outputs_dir(self) -> Path:
         return self.data_dir / "outputs"
+
+    @property
+    def stories_path(self) -> Path:
+        return self.data_dir / "stories.json"
 
     @property
     def cache_dir(self) -> Path:
